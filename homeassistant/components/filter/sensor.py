@@ -34,6 +34,7 @@ from homeassistant.const import (
 from homeassistant.core import (
     Event,
     EventStateChangedData,
+    EventStateReportedData,
     HomeAssistant,
     State,
     callback,
@@ -45,7 +46,10 @@ from homeassistant.helpers.entity_platform import (
     AddConfigEntryEntitiesCallback,
     AddEntitiesCallback,
 )
-from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.event import (
+    async_track_state_change_event,
+    async_track_state_report_event,
+)
 from homeassistant.helpers.reload import async_setup_reload_service
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType, StateType
@@ -261,6 +265,11 @@ class SensorFilter(SensorEntity):
         self._attr_native_unit_of_measurement = None
         self._state: StateType = None
         self._filters = filters
+        self._track_state_reports = any(
+            filt.name
+            in (FILTER_NAME_LOWPASS, FILTER_NAME_TIME_SMA, FILTER_NAME_TIME_THROTTLE)
+            for filt in filters
+        )
         self._attr_icon = None
         self._attr_device_class = None
         self._attr_state_class = None
@@ -277,8 +286,21 @@ class SensorFilter(SensorEntity):
         self._update_filter_sensor_state(event.data["new_state"])
 
     @callback
+    def _update_filter_sensor_state_report_event(
+        self, event: Event[EventStateReportedData]
+    ) -> None:
+        """Handle unchanged source reports at their report time."""
+        self._update_filter_sensor_state(
+            event.data["new_state"], timestamp=event.data["last_reported"]
+        )
+
+    @callback
     def _update_filter_sensor_state(
-        self, new_state: State | None, update_ha: bool = True
+        self,
+        new_state: State | None,
+        update_ha: bool = True,
+        *,
+        timestamp: datetime | None = None,
     ) -> None:
         """Process device state changes."""
         if new_state is None:
@@ -301,7 +323,10 @@ class SensorFilter(SensorEntity):
 
         self._attr_available = True
 
-        temp_state = _State(new_state.last_updated, new_state.state)
+        temp_state = _State(
+            timestamp if timestamp is not None else new_state.last_updated,
+            new_state.state,
+        )
 
         # Reset before filtering so the new unit's first reading is kept
         if self._attr_native_unit_of_measurement != new_state.attributes.get(
@@ -423,13 +448,25 @@ class SensorFilter(SensorEntity):
                     self.hass, [self._entity], self._update_filter_sensor_state_event
                 )
             )
+            if self._track_state_reports:
+                self.async_on_remove(
+                    async_track_state_report_event(
+                        self.hass,
+                        [self._entity],
+                        self._update_filter_sensor_state_report_event,
+                    )
+                )
             # Changes made while starting were not tracked
             if (
-                (state := hass.states.get(self._entity)) is not None
-                and state.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE)
-                and (last_replayed is None or state.last_updated > last_replayed)
-            ):
-                self._update_filter_sensor_state(state)
+                state := hass.states.get(self._entity)
+            ) is not None and state.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+                timestamp = (
+                    state.last_reported
+                    if self._track_state_reports
+                    else state.last_updated
+                )
+                if last_replayed is None or timestamp > last_replayed:
+                    self._update_filter_sensor_state(state, timestamp=timestamp)
 
         self.async_on_remove(async_at_started(self.hass, _async_hass_started))
 

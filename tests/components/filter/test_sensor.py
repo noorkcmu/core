@@ -3,10 +3,12 @@
 from datetime import timedelta
 from unittest.mock import patch
 
+from freezegun.api import FrozenDateTimeFactory
 import pytest
 from pytest_homeassistant.common import (
     MockConfigEntry,
     assert_setup_component,
+    async_capture_events,
     get_fixture_path,
 )
 
@@ -41,6 +43,7 @@ from homeassistant.const import (
     ATTR_UNIT_OF_MEASUREMENT,
     CONF_ENTITY_ID,
     CONF_NAME,
+    EVENT_STATE_CHANGED,
     SERVICE_RELOAD,
     STATE_UNAVAILABLE,
     STATE_UNKNOWN,
@@ -105,6 +108,197 @@ async def test_chain(
 
         state = hass.states.get("sensor.test")
         assert state.state == "18.05"
+
+
+@pytest.mark.parametrize(
+    ("filters", "expected_states"),
+    [
+        pytest.param(
+            [{"filter": "time_simple_moving_average", "window_size": "00:01"}],
+            ["0.0", "0.0", "10.0", "20.0"],
+            id="time_sma",
+        ),
+        pytest.param(
+            [{"filter": "lowpass", "time_constant": 2, "precision": 2}],
+            ["0.0", "10.0", "15.0", "17.5"],
+            id="lowpass",
+        ),
+        pytest.param(
+            [{"filter": "time_throttle", "window_size": "00:01"}],
+            ["0.0", "0.0", "0.0", "20.0"],
+            id="time_throttle",
+        ),
+        pytest.param(
+            [
+                {"filter": "range", "lower_bound": 0, "upper_bound": 20},
+                {"filter": "lowpass", "time_constant": 2, "precision": 2},
+            ],
+            ["0.0", "10.0", "15.0", "17.5"],
+            id="chain",
+        ),
+    ],
+)
+async def test_unchanged_source_reports(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    filters: list[dict[str, str | int]],
+    expected_states: list[str],
+) -> None:
+    """Test time-dependent filters process repeated values at their report time."""
+    assert await async_setup_component(
+        hass,
+        "sensor",
+        {
+            "sensor": {
+                "platform": "filter",
+                "name": "test",
+                "entity_id": "sensor.test_monitored",
+                "filters": filters,
+            }
+        },
+    )
+    await hass.async_block_till_done()
+
+    start = dt_util.utcnow()
+    states = []
+    for offset, value in ((0, "0"), (10, "20"), (40, "20"), (70, "20")):
+        freezer.move_to(start + timedelta(seconds=offset))
+        hass.states.async_set("sensor.test_monitored", value)
+        await hass.async_block_till_done()
+        states.append(hass.states.get("sensor.test").state)
+
+    assert states == expected_states
+    source = hass.states.get("sensor.test_monitored")
+    assert source.last_updated == start + timedelta(seconds=10)
+    assert source.last_reported == start + timedelta(seconds=70)
+
+    hass.states.async_set("sensor.other", "100")
+    hass.states.async_set("sensor.other", "100")
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.test").state == expected_states[-1]
+
+
+@pytest.mark.parametrize(
+    "filter_config",
+    [
+        pytest.param({"filter": "outlier", "window_size": 3}, id="outlier"),
+        pytest.param({"filter": "range", "upper_bound": 100}, id="range"),
+        pytest.param({"filter": "throttle", "window_size": 2}, id="throttle"),
+    ],
+)
+async def test_count_based_filters_ignore_unchanged_reports(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    filter_config: dict[str, str | int],
+) -> None:
+    """Test unchanged reports leave non-time-dependent filters untouched."""
+    assert await async_setup_component(
+        hass,
+        "sensor",
+        {
+            "sensor": {
+                "platform": "filter",
+                "name": "test",
+                "entity_id": "sensor.test_monitored",
+                "filters": [filter_config],
+            }
+        },
+    )
+    await hass.async_block_till_done()
+
+    hass.states.async_set("sensor.test_monitored", "20")
+    await hass.async_block_till_done()
+    last_reported = hass.states.get("sensor.test").last_reported
+
+    freezer.tick(timedelta(seconds=10))
+    hass.states.async_set("sensor.test_monitored", "20")
+    await hass.async_block_till_done()
+
+    assert hass.states.get("sensor.test").last_reported == last_reported
+
+
+async def test_attribute_change_processed_once(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Test attribute changes and repeated reports each filter exactly once."""
+    assert await async_setup_component(
+        hass,
+        "sensor",
+        {
+            "sensor": {
+                "platform": "filter",
+                "name": "test",
+                "entity_id": "sensor.test_monitored",
+                "filters": [{"filter": "lowpass", "time_constant": 2}],
+            }
+        },
+    )
+    await hass.async_block_till_done()
+
+    states = []
+    for value, attributes in (
+        ("0", {}),
+        ("20", {}),
+        ("20", {"source": "updated"}),
+        ("20", {"source": "updated"}),
+    ):
+        freezer.tick(timedelta(seconds=10))
+        hass.states.async_set("sensor.test_monitored", value, attributes)
+        await hass.async_block_till_done()
+        states.append(hass.states.get("sensor.test").state)
+
+    assert states == ["0.0", "10.0", "15.0", "17.5"]
+
+
+async def test_queued_reports_keep_their_timestamps(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Test queued reports use event timestamps even as the source is reused."""
+    assert await async_setup_component(
+        hass,
+        "sensor",
+        {
+            "sensor": {
+                "platform": "filter",
+                "name": "test",
+                "entity_id": "sensor.test_monitored",
+                "filters": [
+                    {"filter": "time_simple_moving_average", "window_size": "00:01"}
+                ],
+            }
+        },
+    )
+    await hass.async_block_till_done()
+
+    start = dt_util.utcnow()
+    hass.states.async_set("sensor.test_monitored", "0")
+    await hass.async_block_till_done()
+
+    freezer.move_to(start + timedelta(seconds=10))
+    hass.states.async_set("sensor.test_monitored", "20")
+    await hass.async_block_till_done()
+
+    events = async_capture_events(hass, EVENT_STATE_CHANGED)
+    freezer.move_to(start + timedelta(seconds=40))
+    hass.states.async_set("sensor.test_monitored", "20")
+    freezer.move_to(start + timedelta(seconds=70))
+    hass.states.async_set("sensor.test_monitored", "20")
+    freezer.move_to(start + timedelta(seconds=100))
+    hass.states.async_set("sensor.test_monitored", "40")
+    await hass.async_block_till_done()
+
+    assert hass.states.get("sensor.test").state == "20.0"
+    assert [
+        event.data["new_state"].state
+        for event in events
+        if event.data["entity_id"] == "sensor.test"
+    ] == ["10.0", "20.0"]
 
 
 @pytest.mark.parametrize(
@@ -514,6 +708,60 @@ async def test_replayed_source_state_not_filtered_twice(
 
     # 10 * 0.9 + 20 * 0.1, filtering 20 again would give 11.9
     assert hass.states.get("sensor.test").state == "11.0"
+
+
+@pytest.mark.parametrize(
+    ("report_offset", "expected_state"),
+    [
+        pytest.param(10, "0.0", id="already_replayed"),
+        pytest.param(70, "20.0", id="reported_again_during_startup"),
+    ],
+)
+async def test_unchanged_source_report_while_starting(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    report_offset: int,
+    expected_state: str,
+) -> None:
+    """Test startup replays history once and catches up to newer reports."""
+    hass.set_state(CoreState.not_running)
+    start = dt_util.utcnow()
+    hass.states.async_set("sensor.test_monitored", "0")
+    initial_state = hass.states.get("sensor.test_monitored")
+    freezer.move_to(start + timedelta(seconds=10))
+    hass.states.async_set("sensor.test_monitored", "20")
+    recorded_state = hass.states.get("sensor.test_monitored")
+
+    with patch(
+        "homeassistant.components.recorder.history.state_changes_during_period",
+        return_value={"sensor.test_monitored": [initial_state, recorded_state]},
+    ):
+        assert await async_setup_component(
+            hass,
+            "sensor",
+            {
+                "sensor": {
+                    "platform": "filter",
+                    "name": "test",
+                    "entity_id": "sensor.test_monitored",
+                    "filters": [
+                        {"filter": "time_simple_moving_average", "window_size": "00:01"}
+                    ],
+                }
+            },
+        )
+        await hass.async_block_till_done()
+
+    assert hass.states.get("sensor.test").state == "0.0"
+    freezer.move_to(start + timedelta(seconds=report_offset))
+    hass.states.async_set("sensor.test_monitored", "20")
+    await hass.async_block_till_done()
+    await hass.async_start()
+    await hass.async_block_till_done()
+
+    assert hass.states.get("sensor.test").state == expected_state
+    assert recorded_state.last_updated == start + timedelta(seconds=10)
 
 
 async def test_setup(

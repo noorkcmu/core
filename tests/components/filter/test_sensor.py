@@ -819,3 +819,95 @@ async def test_reload(recorder_mock: Recorder, hass: HomeAssistant) -> None:
 
     assert hass.states.get("sensor.test") is None
     assert hass.states.get("sensor.filtered_realistic_humidity")
+
+
+def _state_at(value: float, start, minutes: float) -> State:
+    """Return a source state with the given value at start + minutes."""
+    return State(
+        "sensor.test_monitored",
+        str(value),
+        last_updated=start + timedelta(minutes=minutes),
+    )
+
+
+def test_time_sma_repeated_value_reaches_steady_value() -> None:
+    """Repeating an unchanged value later lets the time SMA converge (#154014).
+
+    The source jumps from 20 to 25 and then stays there. A timed refresh feeds
+    the last value again at the current time, so after a full window the
+    1 hour average must be exactly 25 instead of staying near 20.
+    """
+    filt = TimeSMAFilter(
+        window_size=timedelta(hours=1),
+        precision=2,
+        entity=None,
+        type="last",
+        max_sub_interval=timedelta(minutes=30),
+    )
+    start = dt_util.utcnow()
+
+    assert filt.filter_state(_state_at(20, start, 0)).state == 20
+    assert filt.filter_state(_state_at(25, start, 10)).state == 20
+    # half the window is 20 and half is 25
+    assert filt.filter_state(_state_at(25, start, 40)).state == 22.5
+    # the whole window is now covered by 25
+    assert filt.filter_state(_state_at(25, start, 70)).state == 25
+
+
+def test_lowpass_repeated_value_moves_toward_steady_value() -> None:
+    """Repeating an unchanged value moves the lowpass toward it without overshoot."""
+    filt = LowPassFilter(
+        window_size=10,
+        precision=2,
+        entity=None,
+        time_constant=10,
+        max_sub_interval=timedelta(minutes=5),
+    )
+    start = dt_util.utcnow()
+
+    filt.filter_state(_state_at(20, start, 0))
+    previous = 20.0
+    for refresh in range(1, 50):
+        current = filt.filter_state(_state_at(25, start, refresh * 5)).state
+        # never moves away from 25 and never overshoots it
+        assert previous <= current <= 25
+        previous = current
+    # rounding to the precision is fed back, so it settles just below 25
+    assert previous >= 24.9
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        lambda **kw: TimeSMAFilter(
+            window_size=timedelta(minutes=2),
+            precision=2,
+            entity=None,
+            type="last",
+            **kw,
+        ),
+        lambda **kw: LowPassFilter(
+            window_size=10, precision=2, entity=None, time_constant=10, **kw
+        ),
+        lambda **kw: TimeThrottleFilter(
+            window_size=timedelta(minutes=2), precision=2, entity=None, **kw
+        ),
+    ],
+    ids=["time_sma", "lowpass", "time_throttle"],
+)
+def test_max_sub_interval_none_keeps_existing_results(
+    factory, values: list[State]
+) -> None:
+    """With max_sub_interval unset the filters behave exactly as before."""
+    default = factory()
+    explicit_off = factory(max_sub_interval=None)
+
+    for value in values:
+        expected = default.filter_state(
+            State(value.entity_id, value.state, last_updated=value.last_updated)
+        )
+        actual = explicit_off.filter_state(
+            State(value.entity_id, value.state, last_updated=value.last_updated)
+        )
+        assert actual.state == expected.state
+        assert default.skip_processing == explicit_off.skip_processing

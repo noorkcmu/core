@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import partial
 import logging
+from math import isfinite
 from numbers import Number
 import statistics
 from typing import Any, cast, override
@@ -32,6 +33,7 @@ from homeassistant.const import (
     EntityStateAttribute,
 )
 from homeassistant.core import (
+    CALLBACK_TYPE,
     Event,
     EventStateChangedData,
     HomeAssistant,
@@ -45,7 +47,7 @@ from homeassistant.helpers.entity_platform import (
     AddConfigEntryEntitiesCallback,
     AddEntitiesCallback,
 )
-from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.helpers.reload import async_setup_reload_service
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType, StateType
@@ -274,6 +276,13 @@ class SensorFilter(SensorEntity):
         self._attr_native_unit_of_measurement = None
         self._state: StateType = None
         self._filters = filters
+        # An idle sample passes through the entire chain.
+        self._max_sub_interval = min(
+            (interval for filt in filters if (interval := filt.max_sub_interval)),
+            default=None,
+        )
+        self._cancel_recalculation: CALLBACK_TYPE | None = None
+        self._requires_numeric_source = any(filt.only_numbers for filt in filters)
         self._attr_icon = None
         self._attr_device_class = None
         self._attr_state_class = None
@@ -290,10 +299,48 @@ class SensorFilter(SensorEntity):
         self._update_filter_sensor_state(event.data["new_state"])
 
     @callback
+    def _async_cancel_recalculation(self) -> None:
+        """Cancel the pending idle recalculation."""
+        if self._cancel_recalculation is not None:
+            self._cancel_recalculation()
+            self._cancel_recalculation = None
+
+    @callback
+    def _async_schedule_recalculation(self) -> None:
+        """Schedule a recalculation if the source stays idle."""
+        if self._max_sub_interval is not None:
+            self._cancel_recalculation = async_call_later(
+                self.hass, self._max_sub_interval, self._async_recalculate
+            )
+
+    @callback
+    def _async_recalculate(self, now: datetime) -> None:
+        """Filter the current source value at the time the timer fires."""
+        self._cancel_recalculation = None
+        self._update_filter_sensor_state(
+            self.hass.states.get(self._entity), timestamp=now
+        )
+
+    def _is_valid_recalculation_source(self, state: State) -> bool:
+        """Check whether the filter chain can process the source value."""
+        try:
+            value = float(state.state)
+        except ValueError:
+            return not self._requires_numeric_source
+        return isfinite(value)
+
+    @callback
     def _update_filter_sensor_state(
-        self, new_state: State | None, update_ha: bool = True
+        self,
+        new_state: State | None,
+        update_ha: bool = True,
+        *,
+        timestamp: datetime | None = None,
     ) -> None:
         """Process device state changes."""
+        if update_ha:
+            self._async_cancel_recalculation()
+
         if new_state is None:
             _LOGGER.warning(
                 "While updating filter %s, the new_state is None", self.name
@@ -312,9 +359,21 @@ class SensorFilter(SensorEntity):
             self.async_write_ha_state()
             return
 
+        if (
+            self._max_sub_interval is not None
+            and not self._is_valid_recalculation_source(new_state)
+        ):
+            _LOGGER.error(
+                "Invalid source state for filter %s: %s", self.name, new_state.state
+            )
+            return
+
         self._attr_available = True
 
-        temp_state = _State(new_state.last_updated, new_state.state)
+        temp_state = _State(
+            timestamp if timestamp is not None else new_state.last_updated,
+            new_state.state,
+        )
 
         # Reset before filtering so the new unit's first reading is kept
         if self._attr_native_unit_of_measurement != new_state.attributes.get(
@@ -337,6 +396,8 @@ class SensorFilter(SensorEntity):
                     "skip" if filt.skip_processing else filtered_state.state,
                 )
                 if filt.skip_processing:
+                    if update_ha:
+                        self._async_schedule_recalculation()
                     return
                 temp_state = filtered_state
         except ValueError:
@@ -358,12 +419,16 @@ class SensorFilter(SensorEntity):
         )
 
         if update_ha:
+            self._async_schedule_recalculation()
             self.async_write_ha_state()
 
     @override
     async def async_added_to_hass(self) -> None:
         """Register callbacks."""
         last_replayed: datetime | None = None
+
+        if self._max_sub_interval is not None:
+            self.async_on_remove(self._async_cancel_recalculation)
 
         if "recorder" in self.hass.config.components:
             history_list = []
@@ -438,11 +503,15 @@ class SensorFilter(SensorEntity):
             )
             # Changes made while starting were not tracked
             if (
-                (state := hass.states.get(self._entity)) is not None
-                and state.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE)
-                and (last_replayed is None or state.last_updated > last_replayed)
-            ):
-                self._update_filter_sensor_state(state)
+                state := hass.states.get(self._entity)
+            ) is not None and state.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+                if last_replayed is None or state.last_updated > last_replayed:
+                    self._update_filter_sensor_state(state)
+                elif (
+                    self._max_sub_interval is not None
+                    and self._is_valid_recalculation_source(state)
+                ):
+                    self._async_schedule_recalculation()
 
         self.async_on_remove(async_at_started(self.hass, _async_hass_started))
 
@@ -527,8 +596,8 @@ class Filter:
         self._skip_processing = False
         self._window_size = window_size
         self._store_raw = False
-        self._only_numbers = True
-        self._max_sub_interval = max_sub_interval
+        self.only_numbers = True
+        self.max_sub_interval = max_sub_interval
 
     @property
     def window_size(self) -> int | timedelta:
@@ -556,7 +625,7 @@ class Filter:
     def filter_state(self, new_state: _State) -> _State:
         """Implement a common interface for filters."""
         fstate = FilterState(new_state)
-        if self._only_numbers and not isinstance(fstate.state, Number):
+        if self.only_numbers and not isinstance(fstate.state, Number):
             raise ValueError(f"State <{fstate.state}> is not a Number")
 
         filtered = self._filter_state(fstate)
@@ -602,7 +671,7 @@ class RangeFilter(Filter, SensorEntity):
     def _filter_state(self, new_state: FilterState) -> FilterState:
         """Implement the range filter."""
 
-        # We can cast safely here thanks to self._only_numbers = True
+        # We can cast safely here thanks to self.only_numbers = True
         new_state_value = cast(float, new_state.state)
 
         if self._upper_bound is not None and new_state_value > self._upper_bound:
@@ -660,7 +729,7 @@ class OutlierFilter(Filter, SensorEntity):
     def _filter_state(self, new_state: FilterState) -> FilterState:
         """Implement the outlier filter."""
 
-        # We can cast safely here thanks to self._only_numbers = True
+        # We can cast safely here thanks to self.only_numbers = True
         previous_state_values = [cast(float, s.state) for s in self.states]
         new_state_value = cast(float, new_state.state)
 
@@ -713,7 +782,7 @@ class LowPassFilter(Filter, SensorEntity):
 
         new_weight = 1.0 / self._time_constant
         prev_weight = 1.0 - new_weight
-        # We can cast safely here thanks to self._only_numbers = True
+        # We can cast safely here thanks to self.only_numbers = True
         prev_state_value = cast(float, self.states[-1].state)
         new_state_value = cast(float, new_state.state)
         new_state.state = prev_weight * prev_state_value + new_weight * new_state_value
@@ -780,7 +849,7 @@ class TimeSMAFilter(Filter, SensorEntity):
         # left the window last, or by that oldest sample while nothing has left yet
         start = new_state.timestamp - self._time_window
         lead_state = self.last_leak if self.last_leak is not None else self.queue[0]
-        # We can cast safely here thanks to self._only_numbers = True
+        # We can cast safely here thanks to self.only_numbers = True
         lead_value = cast(float, lead_state.state)
         lead_seconds = (self.queue[0].timestamp - start).total_seconds()
         moving_sum = lead_seconds * lead_value + self._queue_sum
@@ -812,7 +881,7 @@ class ThrottleFilter(Filter, SensorEntity):
         super().__init__(
             FILTER_NAME_THROTTLE, window_size, precision=precision, entity=entity
         )
-        self._only_numbers = False
+        self.only_numbers = False
 
     @override
     def _filter_state(self, new_state: FilterState) -> FilterState:
@@ -851,7 +920,7 @@ class TimeThrottleFilter(Filter, SensorEntity):
         )
         self._time_window = window_size
         self._last_emitted_at: datetime | None = None
-        self._only_numbers = False
+        self.only_numbers = False
 
     @override
     def _filter_state(self, new_state: FilterState) -> FilterState:

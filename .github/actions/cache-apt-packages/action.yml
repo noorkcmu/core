@@ -1,11 +1,12 @@
 name: Cache and install APT packages
 description: >-
   Wraps awalsh128/cache-apt-pkgs-action with the workarounds Home Assistant CI
-  needs. Removes the conflicting Microsoft apt source before any apt run, and
-  points the dynamic linker at the host's multiarch lib subdirectories so
-  shared libraries that rely on update-alternatives or postinst-managed paths
-  (eg libblas, liblapack pulled in by ffmpeg) stay reachable since the upstream
-  action does not execute postinst scripts on cache restore.
+  needs. Removes the conflicting Microsoft apt source, refreshes the package
+  indexes, and points the dynamic linker at the host's multiarch lib
+  subdirectories so shared libraries that rely on update-alternatives or
+  postinst-managed paths (eg libblas, liblapack pulled in by ffmpeg) stay
+  reachable since the upstream action does not execute postinst scripts on
+  cache restore.
 
 inputs:
   packages:
@@ -28,11 +29,15 @@ runs:
     - name: Remove conflicting Microsoft apt source
       shell: bash
       run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+    - name: Refresh APT package indexes
+      shell: bash
+      run: sudo apt-get update
     - name: Install apt packages via cache
       uses: awalsh128/cache-apt-pkgs-action@553a35bb8ebd9fcabcb1c9451aa4c98e1b4ca8a9 # v1.6.3
       with:
         packages: ${{ inputs.packages }}
-        version: ${{ inputs.version }}
+        # Invalidate caches saved before refreshing the package indexes.
+        version: ${{ inputs.version }}-index-refresh
         execute_install_scripts: ${{ inputs.execute_install_scripts }}
     - name: Refresh dynamic linker cache
       shell: bash
